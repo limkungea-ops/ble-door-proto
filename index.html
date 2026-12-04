@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BLE 출입 시제품</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 480px; margin: 0 auto; padding: 16px; background:#f4f6f8; color:#222; }
+  h1 { font-size: 20px; }
+  button { width: 100%; padding: 18px; font-size: 18px; border: 0; border-radius: 12px; margin: 8px 0; cursor: pointer; }
+  #open { background: #1565c0; color: #fff; font-size: 24px; padding: 32px; }
+  #open:disabled { background: #90a4ae; }
+  .sub { background: #e0e0e0; font-size: 15px; padding: 12px; }
+  #status { font-size: 22px; text-align: center; padding: 16px; border-radius: 12px; background: #fff; margin: 12px 0; }
+  .ok { color: #2e7d32; } .ng { color: #c62828; }
+  textarea { width: 100%; font-family: monospace; font-size: 13px; box-sizing: border-box; }
+  details { background:#fff; padding: 12px; border-radius: 12px; margin-top: 16px; }
+  #log { font-family: monospace; font-size: 12px; white-space: pre-wrap; color:#555; }
+</style>
+</head>
+<body>
+<h1>BLE 출입 시제품</h1>
+<div id="status">대기 중</div>
+<button id="open">문 열기</button>
+
+<details>
+  <summary>설정 (전자키)</summary>
+  <p>ESP32 펌웨어의 SECRET_HEX 와 같은 64자리 키를 넣고 저장하세요.</p>
+  <textarea id="key" rows="3" placeholder="64자리 16진수"></textarea>
+  <button class="sub" id="save">키 저장</button>
+  <button class="sub" id="gen">새 키 생성 (펌웨어에도 붙여 넣어야 함)</button>
+</details>
+<details><summary>로그</summary><div id="log"></div></details>
+
+<script>
+const SVC  = '7a1e0001-3c4b-4d2a-9f10-6b5d2c8e0a01';
+const CHAL = '7a1e0002-3c4b-4d2a-9f10-6b5d2c8e0a01';
+const RESP = '7a1e0003-3c4b-4d2a-9f10-6b5d2c8e0a01';
+const STAT = '7a1e0004-3c4b-4d2a-9f10-6b5d2c8e0a01';
+const MSG = { OPEN: '✅ 문 열림', DENY: '❌ 인증 실패', LOCKED: '⛔ 잠김 (30초 후 재시도)', EXPIRED: '⌛ 시간 초과, 다시 시도' };
+
+const $ = id => document.getElementById(id);
+const log = m => { $('log').textContent = new Date().toLocaleTimeString() + ' ' + m + '\n' + $('log').textContent; };
+const setStatus = (t, cls='') => { $('status').textContent = t; $('status').className = cls; };
+const hexToBytes = h => new Uint8Array(h.match(/../g).map(x => parseInt(x, 16)));
+const bytesToHex = b => [...b].map(x => x.toString(16).padStart(2, '0')).join('');
+
+// ※ 시제품이라 키를 브라우저 저장소에 보관함. 실제 앱은 Keychain/Keystore 사용.
+$('key').value = localStorage.getItem('doorKey') || '';
+$('save').onclick = () => {
+  const k = $('key').value.trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(k)) return alert('64자리 16진수여야 합니다.');
+  localStorage.setItem('doorKey', k); alert('저장했습니다.');
+};
+$('gen').onclick = () => {
+  if (localStorage.getItem('doorKey') && !confirm('기존 키를 바꿉니다. 펌웨어도 다시 올려야 합니다. 계속할까요?')) return;
+  const k = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
+  $('key').value = k; localStorage.setItem('doorKey', k);
+  alert('새 키를 저장했습니다. 이 키를 펌웨어 SECRET_HEX 에 붙여 넣으세요.');
+};
+
+let device = null;
+
+async function getDevice() {
+  // 한 번 고른 기기는 기억해 두고 재사용 (지원 브라우저에서)
+  if (device) return device;
+  if (navigator.bluetooth.getDevices) {
+    const list = await navigator.bluetooth.getDevices();
+    if (list.length) { device = list[0]; return device; }
+  }
+  device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SVC] }] });
+  return device;
+}
+
+$('open').onclick = async () => {
+  const keyHex = localStorage.getItem('doorKey');
+  if (!keyHex) return alert('먼저 설정에서 키를 저장하세요.');
+  if (!navigator.bluetooth) return alert('이 브라우저는 Web Bluetooth를 지원하지 않습니다. (안드로이드 크롬 권장)');
+  $('open').disabled = true;
+  try {
+    setStatus('연결 중...');
+    const dev = await getDevice();
+    const server = await dev.gatt.connect();
+    log('연결: ' + (dev.name || dev.id));
+    const svc = await server.getPrimaryService(SVC);
+    const stat = await svc.getCharacteristic(STAT);
+    const result = new Promise((res, rej) => {
+      const t = setTimeout(() => rej(new Error('응답 없음')), 5000);
+      stat.addEventListener('characteristicvaluechanged', e => {
+        clearTimeout(t); res(new TextDecoder().decode(e.target.value));
+      }, { once: true });
+    });
+    await stat.startNotifications();
+
+    setStatus('인증 중...');
+    const chal = new Uint8Array((await (await svc.getCharacteristic(CHAL)).readValue()).buffer);
+    const key = await crypto.subtle.importKey('raw', hexToBytes(keyHex), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, chal));
+    await (await svc.getCharacteristic(RESP)).writeValue(mac);
+
+    const s = await result;
+    log('결과: ' + s);
+    setStatus(MSG[s] || s, s === 'OPEN' ? 'ok' : 'ng');
+    if (s === 'OPEN' && navigator.vibrate) navigator.vibrate(200);
+    server.disconnect();
+  } catch (e) {
+    log('오류: ' + e.message);
+    setStatus('오류: ' + e.message, 'ng');
+    if (e.name === 'NotFoundError') device = null;
+    try { device && device.gatt.connected && device.gatt.disconnect(); } catch {}
+  } finally {
+    $('open').disabled = false;
+  }
+};
+</script>
+</body>
+</html>
